@@ -1,0 +1,24 @@
+{
+  "name": "efficient-tool-usage",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Enforces the Efficient Tool Usage rule: call the {toolName}_usage skill once before each {toolName} tool call.",
+  "main": "efficient-tool-usage.ts",
+  "exports": {
+    ".": "./efficient-tool-usage.ts"
+  },
+  "peerDependencies": {
+    "@cline/sdk": "*"
+  },
+  "peerDependenciesMeta": {
+    "@cline/sdk": {
+      "optional": true
+    }
+  },
+  "cline": {
+    "plugins": [{
+      "paths": ["./efficient-tool-usage.ts"],
+      "capabilities": ["hooks"]
+    }]
+  }
+}

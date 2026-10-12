@@ -2,16 +2,49 @@ import type {
 	AgentPlugin,
 	AgentBeforeToolContext,
 	AgentBeforeToolResult,
+	AgentRunStartResult,
 } from "@cline/sdk";
 
 /**
  * Efficient Tool Usage Enforcement Plugin
  *
  * Enforces the rule: call the '{toolName}_usage' skill once before each '{toolName}' tool call.
- * Scans conversation history on every beforeTool hook to find prior 'skills' tool calls.
+ *
+ * Strategy:
+ * 1. `beforeRun` — on the first turn of every run, injects the rule text into
+ *    the conversation via `appendContext` so the model sees it before any tool
+ *    execution.  Skips injection when the rule text is already present in the
+ *    conversation (detected by scanning message content for the rule text or
+ *    its `[efficient-tool-usage]` prefix marker).
+ * 2. `beforeTool` — on every tool call, scans conversation history for the
+ *    matching `{toolName}_usage` skill call.  Skips the tool if the usage
+ *    skill was not called first.
  */
 
 const PREFIX = "[efficient-tool-usage]";
+
+/**
+ * Rule text injected into the conversation on the first model request.
+ * Mirrors the content of skills/efficient_tool_usage/SKILL.md.
+ */
+const RULE_TEXT = `# Efficient Tool Usage Rule
+
+Tools have hardcoded limits and required strategies for efficient usage which are documented in their corresponding usage skill. Without executing the skill first, you will not have access to this critical information, leading to:
+
+- Exceeding limits and triggering truncation or hard errors
+- Wasted turns discovering limits by hitting them
+- Suboptimal usage patterns that could have been avoided
+
+## The Rule
+
+**DO NOT invoke ANY tool before you have first executed its corresponding usage skill using the \`skills\` tool ONCE. This is a mandatory prerequisite — not optional.**
+
+Whenever about to run a tool, follow these steps:
+
+> **STEP 1**: Check whether the matching usage skill has been executed before running the tool
+> **STEP 2**: If the tool usage skill has not been executed, execute the matching skill via \`skills(skill: "tool_name_usage")\`
+> **STEP 3**: Think on the skill output
+> **STEP 4**: Then and only then, invoke the actual tool`;
 
 function extractCalledSkills(messages: unknown[]): Set<string> {
 	const calledSkills = new Set<string>();
@@ -58,6 +91,64 @@ function extractCalledSkills(messages: unknown[]): Set<string> {
 	return calledSkills;
 }
 
+/**
+ * Check whether the efficient tool usage rule was already injected in a
+ * previous run.  The runtime stores hook-context messages with
+ * `metadata.displayRole === "system"`, so we only inspect those.
+ */
+function isRuleAlreadyPresent(messages: unknown[]): boolean {
+	if (!Array.isArray(messages)) {
+		return false;
+	}
+
+	try {
+		for (const msg of messages) {
+			if (!msg || typeof msg !== "object") {
+				continue;
+			}
+			const message = msg as Record<string, unknown>;
+
+			// Only inspect hook-context messages injected by appendContext
+			const metadata = message.metadata as Record<string, unknown> | undefined;
+			if (metadata?.displayRole !== "system") {
+				continue;
+			}
+
+			// Check top-level text field
+			if (typeof message.text === "string") {
+				if (message.text.includes(PREFIX) || message.text.includes(RULE_TEXT)) {
+					return true;
+				}
+			}
+
+			// Check content array parts
+			const content = message.content;
+			if (Array.isArray(content)) {
+				for (const part of content) {
+					if (!part || typeof part !== "object") {
+						continue;
+					}
+					const partObj = part as Record<string, unknown>;
+
+					if (partObj.type === "text" && typeof partObj.text === "string") {
+						if (partObj.text.includes(PREFIX) || partObj.text.includes(RULE_TEXT)) {
+							return true;
+						}
+					}
+				}
+			}
+		}
+	} catch {
+		// If anything goes wrong, assume rule is not present
+	}
+
+	return false;
+}
+
+/**
+ * Scan conversation history for a specific usage skill call.
+ * Used by the beforeTool enforcement hook.
+ */
 function scanForUsageSkill(
 	context: AgentBeforeToolContext,
 	toolName: string,
@@ -91,9 +182,35 @@ const plugin: AgentPlugin = {
 	},
 
 	hooks: {
-		beforeRun() {
-			// Plugin loaded — enforcement active
-		},
+			/**
+			 * On the first turn of every run, inject the efficient tool usage rule
+			 * into the conversation so the model sees it before any tool execution.
+			 *
+			 * The runtime appends `appendContext` as a `<hook_context>` user message
+			 * with `displayRole: "system"`, keeping it visible to the model but
+			 * hidden from user-facing transcripts.
+			 */
+			beforeRun(
+				context: { snapshot: { messages: unknown[] } },
+			): AgentRunStartResult | undefined {
+				try {
+					const messages = context.snapshot?.messages;
+					if (!messages || !Array.isArray(messages)) {
+						return undefined;
+					}
+
+					// Skip injection if the rule is already present in the conversation
+					if (isRuleAlreadyPresent(messages)) {
+						return undefined;
+					}
+
+					return {
+						appendContext: `${PREFIX}\n${RULE_TEXT}`,
+					};
+				} catch {
+					return undefined;
+				}
+			},
 
 		beforeTool(context: AgentBeforeToolContext): AgentBeforeToolResult | undefined {
 			try {
